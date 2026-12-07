@@ -31,3 +31,7 @@ __pycache__
 
 # env
 .venv
+
+# 测试数据准备产物
+/test_data
+/flare_templates

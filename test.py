@@ -95,6 +95,15 @@ def parse_args():
                         help="Random seed.")
     parser.add_argument("--device", type=str, default="cuda",
                         help="Device to run the model on (e.g., 'cuda', 'cpu').")
+    # --- 阶段 0-B 单变量开关（默认值 = 现状行为，不影响既有链路）---
+    parser.add_argument("--vae_encoder_path", type=str, default=None,
+                        help="可选：加载 degradation-aware VAE encoder 权重(.pth)，"
+                             "键集需与 diffusers 的 vae.encoder 一致。默认 None = 用原始 encoder。")
+    parser.add_argument("--no_wavelet_recon", action="store_true",
+                        help="跳过末步 wavelet_reconstruction（输出 = 模型输出，"
+                             "不再与 LQ 低频融合）。默认关闭 = 保持现状。")
+    parser.add_argument("--vae_encode_mode", type=str, default="sample", choices=["sample", "mode"],
+                        help="VAE 编码取样方式: sample(默认, 现状) / mode(取分布均值, 结果可复现)。")
     args = parser.parse_args()
     return args
 
@@ -143,6 +152,9 @@ if __name__ == "__main__":
         model_t=model_args["model_t"],
         coeff_t=model_args["coeff_t"],
         device=args.device,
+        vae_encoder_path=args.vae_encoder_path,
+        wavelet_recon=not args.no_wavelet_recon,
+        vae_encode_mode=args.vae_encode_mode,
     )
     print("Start loading models")
     load_start = time()

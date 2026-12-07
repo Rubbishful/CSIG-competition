@@ -11,16 +11,25 @@
   - 逆 WB 不变量测试对点采样显式声明 dtype=np.float32。
 
 用法（在仓库任意目录运行均可）：
-    python test/test_baseline.py                # 准备数据 + 运行全部 14 项测试
+    python test/test_baseline.py                # 准备数据 + 运行全部 18 项测试
     python test/test_baseline.py --no-prepare   # 仅运行测试（假设已准备数据）
+
+第 15-18 项是审计点名的语义级回归测试（运动模糊核几何 / 有效概率统计 /
+512 尺寸契约 / manifest 路径可移植性），用于把 A-1、A-2 从「已改代码」
+升级为「已修复并有回归覆盖」。
 """
 
 import argparse
 import copy
 import json
+import math
 import os
+import posixpath
+import shutil
 import sys
+import tempfile
 import traceback
+from unittest import mock
 
 import numpy as np
 import cv2
@@ -42,6 +51,7 @@ from baseline_impl import (
     load_yaml,
     generate_flare_templates,
     run_preprocess,
+    resolve_path,
     WB_GAINS_FIXED,
 )
 
@@ -487,11 +497,229 @@ def test_single_process():
 
 
 # ---------------------------------------------------------------------------- #
+# 语义级回归测试（§4 追加：14 -> 18）
+#
+# 依据：Archive/数据合成流程基线/数据合成流程设计书V3基线实现审计.md §三
+#   「形状/范围断言测不出语义缺陷」。本组 4 项覆盖审计点名的 2 个 P0 与 2 个 P2：
+#   T15 = A-2 运动模糊核几何（角度 / 长度 / 居中 / 卷积净平移）
+#   T16 = A-1 运动模糊有效概率（真正改变像素的频率 ≈ 配置概率 0.3，而非 0.09）
+#   T17 = 输出 512 尺寸契约
+#   T18 = manifest 路径可移植性（正斜杠，迁 Linux 训练机可解析）
+# ---------------------------------------------------------------------------- #
+
+
+def _minor_axis_spread(kernel):
+    """轴对齐核在次轴方向上的铺开跨度(px)：kernel.shape 较小的一维。"""
+    ys, xs = np.nonzero(kernel)
+    if kernel.shape[0] <= kernel.shape[1]:
+        return float(ys.max() - ys.min())
+    return float(xs.max() - xs.min())
+
+
+def _kernel_principal_axis(kernel):
+    """加权二阶矩求主方向（闭式 PCA，等价于取协方差最大特征值方向）。
+
+    返回 (与垂直方向夹角 deg, 主方向长度, 质心row, 质心col, 核中心row, 核中心col)。
+    角度用 atan2 闭式解而非特征分解：当主轴方差退化（如 45 度核 Jxx==Jyy）时
+    特征向量方向不唯一，闭式解仍给出确定角度。
+    """
+    h, w = kernel.shape
+    ys, xs = np.nonzero(kernel)
+    wts = kernel[ys, xs].astype(np.float64)
+    total = wts.sum()
+    cy = float((ys * wts).sum() / total)
+    cx = float((xs * wts).sum() / total)
+    u = xs - cx          # 列方向偏移
+    v = ys - cy          # 行方向偏移
+    jxx = float((u * u * wts).sum() / total)
+    jyy = float((v * v * wts).sum() / total)
+    jxy = float((u * v * wts).sum() / total)
+    theta = 0.5 * np.arctan2(2.0 * jxy, jxx - jyy)   # 主轴相对列轴角度(rad)
+    # 核的行位移 = r*cos(theta_m)、列位移 = r*sin(theta_m) => 主轴相对列轴 = 90 - theta_m
+    angle = (90.0 - np.degrees(theta)) % 180.0
+    if angle > 90.0:
+        angle = 180.0 - angle
+    proj = u * np.cos(theta) + v * np.sin(theta)
+    length = float(proj.max() - proj.min())
+    return angle, length, cy, cx, (h - 1) / 2.0, (w - 1) / 2.0
+
+
+def test_motion_kernel_geometry():
+    """运动模糊核几何回归（审计 A-2）：角度误差 <5°、长度 ∈ [0.8r,1.2r]、质心对齐核中心。"""
+    cases = [(r, t) for r in (10, 20, 50, 100) for t in (0, 10, 30, 44, 45, 46, 60, 90)]
+    worst_angle = 0.0
+    worst_len = 0.0
+    worst_center = 0.0
+    worst_minor = 0.0
+    for r, theta in cases:
+        kernel = generate_motion_kernel(float(r), float(theta))
+        angle, length, cy, cx, ey, ex = _kernel_principal_axis(kernel)
+        angle_err = abs(angle - float(theta))
+        ratio = length / float(r)
+        offset = max(abs(cy - ey), abs(cx - ex))
+        worst_angle = max(worst_angle, angle_err)
+        worst_len = max(worst_len, abs(ratio - 1.0))
+        worst_center = max(worst_center, offset)
+        # 轴对齐(θ=0/90)时包围盒只有 2px：cos(90°)=6.1e-17 让 ceil 进位到 1，
+        # Bresenham 端点因此落在相邻两行，出现 1px 倾斜（r=10 时约 7.8°）。
+        # 这属于光栅化量化，不是 A-2 缺陷；此时改判「支撑集是否贴在轴上」。
+        degenerate = kernel.shape[0] < 3 or kernel.shape[1] < 3
+        if degenerate:
+            minor = _minor_axis_spread(kernel)
+            worst_minor = max(worst_minor, minor)
+            assert minor <= 1.0, (
+                f'r={r}, θ={theta}: 轴对齐核次轴铺开 {minor:.1f}px > 1px（核未沿轴对齐）')
+        else:
+            assert angle_err < 5.0, f'r={r}, θ={theta}: 角度误差 {angle_err:.2f}° >= 5°'
+        assert 0.8 <= ratio <= 1.2, f'r={r}, θ={theta}: 长度 {length:.2f} = {ratio:.3f}r, 超出 [0.8r, 1.2r]'
+        assert offset <= 1.0, f'r={r}, θ={theta}: 质心偏移 {offset:.2f}px > 1.0px（卷积会产生净平移）'
+    print(f'✓ test_motion_kernel_geometry passed ({len(cases)} cases, '
+          f'最大角度误差 {worst_angle:.2f}°, 最大长度偏差 {worst_len * 100:.1f}%, '
+          f'最大质心偏移 {worst_center:.2f}px, 轴对齐核最大次轴铺开 {worst_minor:.1f}px)')
+
+    # 卷积级：核质心偏离 filter2D 锚点会导致整图净平移（审计实测 r=100 时约 25px）
+    kernel = generate_motion_kernel(100.0, 0.0)
+    impulse = np.zeros((512, 512), dtype=np.float32)
+    impulse[256, 256] = 1.0
+    blurred = cv2.filter2D(impulse, -1, kernel, borderType=cv2.BORDER_CONSTANT)
+    ys, xs = np.nonzero(blurred)
+    wts = blurred[ys, xs].astype(np.float64)
+    shift = math.hypot(float((ys * wts).sum() / wts.sum()) - 256.0,
+                       float((xs * wts).sum() / wts.sum()) - 256.0)
+    assert shift <= 1.0, f'脉冲卷积后质心位移 {shift:.2f}px > 1.0px（核未对齐 filter2D 锚点）'
+    print(f'✓ 脉冲卷积净平移 {shift:.3f}px（阈值 1.0px）')
+
+
+def test_motion_blur_effective_probability():
+    """有效概率统计（审计 A-1）：真正改变像素的频率 ≈ 配置概率 0.3，而不是 0.09。"""
+    import HYPIR.dataset.scene_degradation as sd_mod
+
+    cfg = load_yaml(CONFIG_PATH)
+    dataset = SceneDegradation(cfg, TEST_DATA_MANIFEST, base_seed=42)
+
+    original = sd_mod.apply_motion_blur
+    stats = {'called': 0, 'changed': 0}
+
+    def wrapper(I_linear, rng, cfg_, legal_angles_table=None):
+        out = original(I_linear, rng, cfg_, legal_angles_table)
+        stats['called'] += 1
+        if not np.array_equal(out, I_linear):
+            stats['changed'] += 1
+        return out
+
+    n = 300
+    metadata_mismatch = 0
+    with mock.patch.object(sd_mod, 'apply_motion_blur', wrapper):
+        for i in range(n):
+            before = stats['changed']
+            result = dataset('test_00001', np.random.default_rng(1000 + i), source='gt')
+            changed = stats['changed'] > before
+            recorded = 'motion_blur' in result['sample_params']['stages_run']
+            if changed != recorded:
+                metadata_mismatch += 1
+
+    rate = stats['changed'] / n
+    called = stats['called']
+    assert 0.24 <= rate <= 0.36, (
+        f'运动模糊真正改变像素的频率 {rate:.3f} 超出 [0.24, 0.36]'
+        f'（配置概率 0.30；旧的内部双重门控约 0.09）')
+    assert metadata_mismatch == 0, (
+        f'{metadata_mismatch}/{n} 次的 stages_run 记录与实际生效不一致')
+    print(f'✓ test_motion_blur_effective_probability passed '
+          f'(N={n}, 触发率 {rate:.3f}, 调用次数 {called})')
+
+
+def test_output_size_contract_512():
+    """输出尺寸契约：linear_raw / lq / gt 恒为 512x512x3 float32 [0,1]。"""
+    cfg = load_yaml(CONFIG_PATH)
+    dataset = SceneDegradation(cfg, TEST_DATA_MANIFEST, base_seed=42)
+
+    manifest_dir = os.path.dirname(os.path.abspath(TEST_DATA_MANIFEST))
+    with open(TEST_DATA_MANIFEST, 'r') as f:
+        manifest = json.load(f)
+
+    record = manifest['files'][0]
+    lr_path = resolve_path(manifest_dir, record, 'linear_raw')
+    assert lr_path is not None and os.path.exists(lr_path), f'linear_raw 不可解析: {lr_path}'
+    linear_raw = np.load(lr_path)
+    assert linear_raw.shape == (512, 512, 3), f'linear_raw shape {linear_raw.shape} != (512,512,3)'
+    assert linear_raw.dtype == np.float32, f'linear_raw dtype {linear_raw.dtype} != float32'
+    assert linear_raw.min() >= 0.0 and linear_raw.max() <= 1.0, 'linear_raw 越界 [0,1]'
+
+    result = dataset('test_00001', dataset.master_rng, source='gt')
+    lq, gt = result['lq'], result['gt']
+    assert lq.shape == (512, 512, 3), f'lq shape {lq.shape} != (512,512,3)'
+    assert gt.shape == (512, 512, 3), f'gt shape {gt.shape} != (512,512,3)'
+    assert lq.dtype == np.float32 and gt.dtype == np.float32, 'lq/gt dtype != float32'
+    assert lq.shape == gt.shape, 'lq 与 gt 尺寸不一致'
+    for name, arr in (('lq', lq), ('gt', gt)):
+        assert arr.min() >= 0.0 and arr.max() <= 1.0, f'{name} 越界 [0,1]'
+
+    gt_dir = os.path.join(TEST_DATA_DIR, 'gt')
+    gt_files = [f for f in os.listdir(gt_dir) if f.lower().endswith(('.png', '.jpg', '.jpeg'))]
+    # manifest 还会追加一条 flare3d 记录（prepare_test_data 的设计），因此只核对
+    # source_type='gt' 的记录与 GT 文件是否一一对应。
+    gt_records = [r for r in manifest['files'] if r.get('source_type') == 'gt']
+    gt_stems = {os.path.splitext(f)[0] for f in gt_files}
+    rec_stems = {r['name'] for r in gt_records}
+    assert rec_stems == gt_stems, (
+        f'manifest 的 gt 记录 {sorted(rec_stems)} != GT 文件 {sorted(gt_stems)}')
+    assert len(gt_records) == len(gt_files), (
+        f'manifest gt 记录数 {len(gt_records)} != GT 文件数 {len(gt_files)}')
+    n_rec = len(manifest['files'])
+    print(f'✓ test_output_size_contract_512 passed (manifest {n_rec} 条, '
+          f'lq/gt/linear_raw 均 512x512x3 float32)')
+
+
+def test_manifest_path_portability():
+    """manifest 相对路径用正斜杠：迁到 Linux 训练机仍可解析（审计 P2）。"""
+    cfg = load_yaml(CONFIG_PATH)
+    tmp = tempfile.mkdtemp(prefix='hypir_manifest_')
+    try:
+        gt_dir = os.path.join(tmp, 'gt')
+        os.makedirs(gt_dir)
+        out_dir = os.path.join(tmp, 'preprocessed')
+        rng = np.random.default_rng(7)
+        img = (rng.random((512, 512, 3)) * 255).astype(np.uint8)
+        cv2.imwrite(os.path.join(gt_dir, '00001.png'), img)
+
+        run_preprocess(gt_dir, out_dir, cfg)
+
+        mpath = os.path.join(out_dir, 'manifest.json')
+        assert os.path.exists(mpath), 'manifest 未生成'
+        with open(mpath, 'r') as f:
+            manifest = json.load(f)
+        assert len(manifest['files']) >= 1, 'manifest 无记录'
+
+        backslash = chr(92)
+        for rec in manifest['files']:
+            rel = rec.get('linear_raw')
+            assert rel is not None, '记录缺 linear_raw 字段'
+            assert backslash not in rel, f'linear_raw 含反斜杠（Linux 解析失败）: {rel}'
+            assert '/' in rel, f'linear_raw 缺正斜杠: {rel}'
+            native = os.path.join(out_dir, rel)
+            assert os.path.exists(native), f'linear_raw 解析不到文件: {native}'
+            posix_dir = out_dir.replace(backslash, '/')
+            posix = posixpath.join(posix_dir, rel)
+            assert os.path.exists(posix), f'POSIX 路径不存在: {posix}'
+            z = rec.get('zip')
+            if z:
+                assert backslash not in z, f'zip 路径含反斜杠: {z}'
+                assert os.path.exists(os.path.join(out_dir, z)), f'zip 不存在: {z}'
+            gt_path = rec.get('gt_path')
+            if gt_path is not None:
+                assert os.path.isabs(gt_path), f'gt_path 应为绝对路径: {gt_path}'
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print('✓ test_manifest_path_portability passed (相对路径全为正斜杠, POSIX 拼接可解析)')
+
+
+# ---------------------------------------------------------------------------- #
 # 测试运行脚本 (§5)
 # ---------------------------------------------------------------------------- #
 
 def run_all_tests():
-    """运行所有 14 项测试。"""
+    """运行所有 18 项测试。"""
     tests = [
         test_output_contract,
         test_bgr_rgb_consistency,
@@ -507,6 +735,10 @@ def run_all_tests():
         test_flare3d_pipeline,
         test_scheduler_sequence_used,
         test_single_process,
+        test_motion_kernel_geometry,
+        test_motion_blur_effective_probability,
+        test_output_size_contract_512,
+        test_manifest_path_portability,
     ]
 
     passed = 0

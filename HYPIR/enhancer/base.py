@@ -20,6 +20,9 @@ class BaseEnhancer:
         model_t,
         coeff_t,
         device,
+        vae_encoder_path: str | None = None,
+        wavelet_recon: bool = True,
+        vae_encode_mode: str = "sample",
     ):
         self.base_model_path = base_model_path
         self.weight_path = weight_path
@@ -30,6 +33,13 @@ class BaseEnhancer:
 
         self.weight_dtype = torch.bfloat16
         self.device = device
+
+        # 阶段 0-B 的单变量开关：默认值 = 现状行为，保证既有链路不受影响。
+        self.vae_encoder_path = vae_encoder_path
+        self.wavelet_recon = wavelet_recon
+        if vae_encode_mode not in ("sample", "mode"):
+            raise ValueError(f"Unsupported vae_encode_mode: {vae_encode_mode}")
+        self.vae_encode_mode = vae_encode_mode
 
     def init_models(self):
         self.init_scheduler()
@@ -48,6 +58,13 @@ class BaseEnhancer:
     def init_vae(self):
         self.vae = AutoencoderKL.from_pretrained(
             self.base_model_path, subfolder="vae", torch_dtype=self.weight_dtype).to(self.device)
+        if self.vae_encoder_path is not None:
+            # 可选加载 degradation-aware encoder（论文 stage (b) 产物）。
+            # 键集与 diffusers 的 vae.encoder 完全一致（106/106），可直接 strict=True 载入。
+            state_dict = torch.load(self.vae_encoder_path, map_location="cpu", weights_only=True)
+            self.vae.encoder.load_state_dict(state_dict, strict=True)
+            self.vae.encoder.to(device=self.device, dtype=self.weight_dtype)
+            print(f"Loaded VAE encoder from {self.vae_encoder_path}")
         self.vae.eval().requires_grad_(False)
 
     @overload
@@ -113,8 +130,14 @@ class BaseEnhancer:
         pw = (w1 + vae_scale_factor - 1) // vae_scale_factor * vae_scale_factor - w1
         lq = F.pad(lq, (0, pw, 0, ph), mode="constant", value=0)
         # Encode
+        def _encode(lq_tile):
+            latent_dist = self.vae.encode(lq_tile).latent_dist
+            if self.vae_encode_mode == "mode":
+                return latent_dist.mode()
+            return latent_dist.sample()
+
         z_lq = make_tiled_fn(
-            fn=lambda lq_tile: self.vae.encode(lq_tile).latent_dist.sample(),
+            fn=_encode,
             size=patch_size,
             stride=stride,
             scale_type="down",
@@ -149,7 +172,8 @@ class BaseEnhancer:
         x = x[..., :h1, :w1]
         x = (x + 1) / 2
         x = F.interpolate(input=x, size=(h0, w0), mode="bicubic", antialias=True)
-        x = wavelet_reconstruction(x, ref.to(device=self.device))
+        if self.wavelet_recon:
+            x = wavelet_reconstruction(x, ref.to(device=self.device))
 
         if return_type == "pt":
             return x.clamp(0, 1).cpu()
