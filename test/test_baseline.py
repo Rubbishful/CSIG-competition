@@ -11,12 +11,16 @@
   - 逆 WB 不变量测试对点采样显式声明 dtype=np.float32。
 
 用法（在仓库任意目录运行均可）：
-    python test/test_baseline.py                # 准备数据 + 运行全部 18 项测试
+    python test/test_baseline.py                # 准备数据 + 运行全部 22 项测试
     python test/test_baseline.py --no-prepare   # 仅运行测试（假设已准备数据）
 
 第 15-18 项是审计点名的语义级回归测试（运动模糊核几何 / 有效概率统计 /
 512 尺寸契约 / manifest 路径可移植性），用于把 A-1、A-2 从「已改代码」
 升级为「已修复并有回归覆盖」。
+
+第 19-22 项是 W-9/W-4/W-5 引入共享层 A（opt-in 遥测）与复合退化后新增的
+回归测试：遥测不得改变随机流 / stages_run 语义 / 复合退化联合触发 /
+分布校验器自检。
 """
 
 import argparse
@@ -600,8 +604,9 @@ def test_motion_blur_effective_probability():
     original = sd_mod.apply_motion_blur
     stats = {'called': 0, 'changed': 0}
 
-    def wrapper(I_linear, rng, cfg_, legal_angles_table=None):
-        out = original(I_linear, rng, cfg_, legal_angles_table)
+    def wrapper(I_linear, rng, cfg_, legal_angles_table=None, **kwargs):
+        # **kwargs 透传：核心管线新增的 trace 遥测参数（可选，默认 None）
+        out = original(I_linear, rng, cfg_, legal_angles_table, **kwargs)
         stats['called'] += 1
         if not np.array_equal(out, I_linear):
             stats['changed'] += 1
@@ -714,12 +719,226 @@ def test_manifest_path_portability():
     print('✓ test_manifest_path_portability passed (相对路径全为正斜杠, POSIX 拼接可解析)')
 
 
+def test_telemetry_does_not_change_rng():
+    """遥测不得改变随机流：telemetry=True/False 的 LQ/GT 必须逐像素一致。
+
+    这是共享层 A（opt-in 遥测）的核心不变式——遥测只读取已抽到的值，
+    绝不多抽一次随机数。
+    """
+    cfg = load_yaml(CONFIG_PATH)
+    dataset = SceneDegradation(cfg, TEST_DATA_MANIFEST, base_seed=42)
+
+    with open(TEST_DATA_MANIFEST, 'r') as f:
+        manifest = json.load(f)
+    names = [rec['name'] for rec in manifest['files']
+             if rec.get('source_type') == 'gt'][:2]
+
+    for name in names:
+        seed = 4242
+        a = dataset(name, np.random.default_rng(seed), source='gt')
+        b = dataset(name, np.random.default_rng(seed), source='gt', telemetry=True)
+        assert np.array_equal(a['lq'], b['lq']), (
+            f'{name}: 遥测开关改变了 LQ 像素（遥测多抽了随机数）')
+        assert np.array_equal(a['gt'], b['gt']), (
+            f'{name}: 遥测开关改变了 GT 像素')
+        assert 'stages' not in a['sample_params'], (
+            '未开启遥测时不应写入 stages 字段')
+        stages = b['sample_params']['stages']
+        assert len(stages) == 5, (
+            f'遥测应覆盖 5 个阶段, 实际 {len(stages)}')
+        for st in stages:
+            for key in ('stage', 'enabled', 'changed', 'params'):
+                assert key in st, f'遥测项缺少字段 {key}: {st}'
+            assert isinstance(st['enabled'], bool)
+            assert isinstance(st['changed'], bool)
+            assert isinstance(st['params'], dict)
+        assert 'vc_telemetry' in b['sample_params'], '遥测缺少 vc_telemetry'
+    print('✓ test_telemetry_does_not_change_rng passed '
+          f'({len(names)} 样本, 遥测开/关 LQ 逐像素一致)')
+
+
+def test_stages_run_matches_changed():
+    """stages_run 语义回归：记入 stages_run 的阶段必须真的改变了像素。
+
+    对应审计 P1-5（stages_run 记录了实际未生效的阶段）。
+    """
+    cfg = load_yaml(CONFIG_PATH)
+    dataset = SceneDegradation(cfg, TEST_DATA_MANIFEST, base_seed=42)
+
+    with open(TEST_DATA_MANIFEST, 'r') as f:
+        manifest = json.load(f)
+    names = [rec['name'] for rec in manifest['files']
+             if rec.get('source_type') == 'gt']
+    assert names, '测试 manifest 中没有 source_type=gt 的记录'
+
+    mismatch = 0
+    for i in range(40):
+        name = names[i % len(names)]
+        res = dataset(name, np.random.default_rng(9000 + i), source='gt',
+                      telemetry=True)
+        st = {s['stage']: s for s in res['sample_params']['stages']}
+        run = res['sample_params']['stages_run']
+        for stage in run:
+            assert stage in st, f'stages_run 含未知阶段: {stage}'
+            if not st[stage]['changed']:
+                mismatch += 1
+        # flare: 门控放行 ⟺ 记入 stages_run
+        assert ('flare' in run) == st['flare']['enabled'], (
+            'flare 门控结果与 stages_run 记录不一致')
+        # 必选阶段一定改变了像素
+        for stage in ('sensor_noise', 'forward_isp', 'zoom_jpeg'):
+            assert st[stage]['changed'], f'必选阶段 {stage} 未改变像素'
+    assert mismatch == 0, (
+        f'{mismatch} 次 stages_run 记录与像素实际变化不一致')
+    print('✓ test_stages_run_matches_changed passed '
+          '(40 链, stages_run 与 changed 一致)')
+
+
+def test_compound_degradation_joint_trigger():
+    """复合退化联合触发：命中时成员跳过自身门控并采用 overrides 参数。"""
+    import HYPIR.dataset.scene_degradation as sd_mod
+
+    cfg = load_yaml(CONFIG_PATH)
+    with open(TEST_DATA_MANIFEST, 'r') as f:
+        manifest = json.load(f)
+    name = manifest['files'][0]['name']
+
+    # ① 空 compound 不得消耗随机数（未启用复合退化时行为与原实现一致）
+    r1 = np.random.default_rng(5)
+    r2 = np.random.default_rng(5)
+    assert sd_mod.resolve_compound([], r1) == {}
+    assert r1.random() == r2.random(), '空 compound 不应消耗随机数'
+
+    # ② 显式空 compound 与「无 compound 键」→ 逐像素一致
+    #    注意：主配置在 W-5 之后带上了 compound 段（会多抽一次随机数），
+    #    因此「改动前基线」必须显式去掉该键才能作为等价对照。
+    cfg_plain = copy.deepcopy(cfg)
+    cfg_plain['forward_isp'].pop('compound', None)
+    cfg_empty = copy.deepcopy(cfg_plain)
+    cfg_empty['forward_isp']['compound'] = []
+    ds_plain = SceneDegradation(cfg_plain, TEST_DATA_MANIFEST, base_seed=42)
+    ds_empty = SceneDegradation(cfg_empty, TEST_DATA_MANIFEST, base_seed=42)
+    seed = 777
+    a = ds_plain(name, np.random.default_rng(seed), source='gt')
+    b = ds_empty(name, np.random.default_rng(seed), source='gt')
+    assert np.array_equal(a['lq'], b['lq']), '空 compound 改变了输出像素'
+
+    # ③ prob=1.0 的复合条目 → color_cast 与 sharpening 同时强制生效
+    cfg_cmp = copy.deepcopy(cfg)
+    cfg_cmp['forward_isp']['compound'] = [{
+        'name': 'cast_ring',
+        'prob': 1.0,
+        'members': ['color_cast', 'sharpening'],
+        'overrides': {
+            'color_cast': {'offset_range': [0.05, 0.05]},
+            'sharpening': {'amount_range': [0.9, 0.9]},
+        },
+    }]
+    ds_cmp = SceneDegradation(cfg_cmp, TEST_DATA_MANIFEST, base_seed=42)
+    c = ds_cmp(name, np.random.default_rng(seed), source='gt', telemetry=True)
+    fwd = [s for s in c['sample_params']['stages']
+           if s['stage'] == 'forward_isp'][0]
+    fp = fwd['params']
+    assert 'compound' in fp, '遥测缺少 compound 记录'
+    assert 'color_cast' in fp['compound'] and 'sharpening' in fp['compound'], (
+        f'复合条目未同时命中两个成员: {fp["compound"]}')
+    cc = fp['color_cast']
+    sh = fp['sharpening']
+    assert cc['applied'] and cc['forced'], f'偏色未被强制生效: {cc}'
+    assert sh['applied'] and sh['forced'], f'锐化未被强制生效: {sh}'
+    assert np.allclose(cc['offsets'], [0.05, 0.05, 0.05]), (
+        f'偏色偏移未落在 overrides 区间: {cc["offsets"]}')
+    assert abs(sh['amount'] - 0.9) < 1e-9, (
+        f'锐化强度未落在 overrides 区间: {sh["amount"]}')
+    assert not np.array_equal(a['lq'], c['lq']), '复合退化未改变输出像素'
+    print('✓ test_compound_degradation_joint_trigger passed '
+          '(空 compound 不耗随机数; 命中时双成员强制生效)')
+
+
+def test_coverage_tool_smoke():
+    """W-4 工具自检：端到端跑通，行数/特征/CSV/图结构正确，sklearn KMeans 可复现。"""
+    import csv
+    import shutil
+    import subprocess
+    from sklearn.cluster import KMeans
+
+    # ① sklearn 可导入 + KMeans 固定 random_state 可复现
+    X = np.random.default_rng(0).normal(size=(40, 4))
+    a = KMeans(n_clusters=4, random_state=42, n_init=10).fit_predict(X)
+    b = KMeans(n_clusters=4, random_state=42, n_init=10).fit_predict(X)
+    assert (a == b).all(), 'KMeans 固定 random_state 不可复现'
+
+    tmp = tempfile.mkdtemp(prefix='hypir_w4_')
+    try:
+        eval_dir = os.path.join(tmp, 'eval')
+        test_dir = os.path.join(tmp, 'test')
+        out_dir = os.path.join(tmp, 'out')
+        os.makedirs(eval_dir)
+        os.makedirs(test_dir)
+        gt_dir = os.path.join(BASE_DIR, 'test_data', 'gt')
+        src = os.path.join(gt_dir, 'test_00001.png')
+        src2 = os.path.join(gt_dir, 'test_00002.png')
+        shutil.copyfile(src, os.path.join(eval_dir, 'case1_lq.jpg'))
+        shutil.copyfile(src, os.path.join(eval_dir, 'case1_gt.jpg'))
+        shutil.copyfile(src, os.path.join(test_dir, 'case1.jpg'))
+        shutil.copyfile(src2, os.path.join(test_dir, 'case2.jpg'))
+
+        tool = os.path.join(BASE_DIR, 'tools', 'eval_distribution_coverage.py')
+        delta_csv = os.path.join(BASE_DIR, '..', 'Archive', '基线模型测试集效果分析.csv')
+        cmd = [sys.executable, tool,
+               '--config', CONFIG_PATH,
+               '--manifest', TEST_DATA_MANIFEST,
+               '--eval-dir', eval_dir,
+               '--test-dir', test_dir,
+               '--delta-csv', delta_csv,
+               '--num-samples', '3',
+               '--max-eval-cases', '1',
+               '--max-test-images', '2',
+               '--seed', '42',
+               '--out-dir', out_dir]
+        proc = subprocess.run(cmd, cwd=BASE_DIR, capture_output=True, text=True)
+        assert proc.returncode == 0, ('W-4 工具运行失败:\n' + proc.stdout[-1500:]
+                                      + proc.stderr[-1500:])
+
+        csv_path = os.path.join(out_dir, '合成分布校验.csv')
+        md_path = os.path.join(out_dir, '合成分布校验.md')
+        png_path = os.path.join(out_dir, 'assets', 'dist_coverage.png')
+        assert os.path.exists(csv_path), '缺少合成分布校验.csv'
+        assert os.path.exists(md_path), '缺少合成分布校验.md'
+        assert os.path.exists(png_path), '缺少 dist_coverage.png'
+        assert os.path.getsize(png_path) > 10000, '分布图过小，疑似未正确生成'
+
+        with open(csv_path, 'r', encoding='utf-8-sig') as f:
+            rows = list(csv.DictReader(f))
+        n_synth = sum(1 for r in rows if r['source'] == 'synth')
+        n_eval = sum(1 for r in rows if r['source'] == 'eval_crop')
+        n_test = sum(1 for r in rows if r['source'] == 'test_512')
+        assert n_synth == 3, '合成样本行数不对: %d' % n_synth
+        assert n_eval == 4, '验证集裁剪行数不对: %d' % n_eval
+        assert n_test == 2, '测试集行数不对: %d' % n_test
+        feats = ('rms', 'hf_ratio', 'flat_res', 'cast_norm',
+                 'sharpness', 'noise_est', 'color_cast', 'edge_ringing')
+        for r in rows:
+            if r['source'] != 'synth':
+                continue
+            for ft in feats:
+                assert r[ft] != '', '合成样本缺少特征 %s' % ft
+                float(r[ft])
+        with open(md_path, 'r', encoding='utf-8') as f:
+            md = f.read()
+        assert '联合覆盖' in md, '报告缺少联合覆盖结论'
+        print('✓ test_coverage_tool_smoke passed '
+              '(工具端到端跑通, 行数 3/4/2, 分布图已生成)')
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 # ---------------------------------------------------------------------------- #
 # 测试运行脚本 (§5)
 # ---------------------------------------------------------------------------- #
 
 def run_all_tests():
-    """运行所有 18 项测试。"""
+    """运行所有 22 项测试。"""
     tests = [
         test_output_contract,
         test_bgr_rgb_consistency,
@@ -739,6 +958,10 @@ def run_all_tests():
         test_motion_blur_effective_probability,
         test_output_size_contract_512,
         test_manifest_path_portability,
+        test_telemetry_does_not_change_rng,
+        test_stages_run_matches_changed,
+        test_compound_degradation_joint_trigger,
+        test_coverage_tool_smoke,
     ]
 
     passed = 0

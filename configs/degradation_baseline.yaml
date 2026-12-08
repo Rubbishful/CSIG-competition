@@ -57,6 +57,18 @@ forward_isp:
     prob: 0.5
     offset_range: [-0.04, 0.04]
     affected_channels: ["r", "g", "b"]
+  # 复合退化联合触发（W-5）：命中时成员跳过自身 prob 门控，并采用 overrides 的参数区间。
+  # 缺省（无本段）时管线完全不抽随机数，行为与改动前逐像素一致（回归测试 T21 锁定）。
+  # 注：base 的 color_cast.offset_range 保持 ±0.04 不变 —— W-4 实测合成侧 color_cast
+  # p95=62.22 已高于测试集 C0 簇中位 42.8，按预注册决策规则不放宽基线区间；
+  # 下面的 ±0.12 只是「复合人口」内部的幅度设计，不是基线参数变更。
+  compound:
+    - name: cast_ring
+      prob: 0.35
+      members: [color_cast, sharpening]
+      overrides:
+        color_cast: {offset_range: [-0.12, 0.12]}
+        sharpening: {amount_range: [0.5, 1.0]}
   sharpening:
     prob: 0.7
     amount_range: [0.1, 0.5]

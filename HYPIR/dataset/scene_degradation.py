@@ -226,35 +226,57 @@ def inverse_isp(I_srgb: np.ndarray, vc: dict, cfg: dict) -> np.ndarray:
 # 虚拟相机参数采样（参数一致性）
 # ---------------------------------------------------------------------------- #
 
-def sample_wb_gains(rng: np.random.Generator, cfg: dict) -> np.ndarray:
-    """以固定基准为中心的小扰动，不做全区间重采样。"""
+def sample_wb_gains(rng: np.random.Generator, cfg: dict,
+                    trace: dict | None = None) -> np.ndarray:
+    """以固定基准为中心的小扰动，不做全区间重采样。
+
+    trace: 可选遥测字典（默认 None -> 行为与原实现完全一致）。
+    约定：只记录「已经抽取」的值，绝不为了填 trace 多抽一次随机数。
+    """
     wb = cfg['forward_isp']['white_balance']
     # 固定基准 = 区间中点
     g_r_base = float(np.mean(wb['r_gain_range']))  # 2.35
     g_b_base = float(np.mean(wb['b_gain_range']))  # 2.6
     g_g = wb['g_gain']  # 1.0
 
+    perturbed = False
     if rng.random() < wb['perturbation_prob']:
+        perturbed = True
         delta = wb['perturbation_range']
         g_r = g_r_base * (1.0 + rng.uniform(*delta))
         g_b = g_b_base * (1.0 + rng.uniform(*delta))
     else:
         g_r, g_b = g_r_base, g_b_base
 
+    if trace is not None:
+        trace['wb'] = {
+            'perturbed': perturbed,
+            'gains': [float(g_r), float(g_g), float(g_b)],
+        }
+
     return np.array([g_r, g_g, g_b], dtype=np.float32)
 
 
-def sample_ccm_matrix(rng: np.random.Generator, cfg: dict) -> np.ndarray:
-    """采样 CCM 矩阵 (固定基准 + 可选扰动)。"""
+def sample_ccm_matrix(rng: np.random.Generator, cfg: dict,
+                       trace: dict | None = None) -> np.ndarray:
+    """采样 CCM 矩阵 (固定基准 + 可选扰动)。
+
+    trace: 可选遥测字典；只记录已抽取的值，不额外抽随机数。
+    """
     cc = cfg['forward_isp']['color_correction']
     M_base = np.array(cc['base_matrix'], dtype=np.float32)
+    perturbed = False
     if rng.random() < cc['perturbation_prob']:
+        perturbed = True
         perturb = rng.uniform(-cc['perturbation_range'],
                               cc['perturbation_range'],
                               size=(3, 3)).astype(np.float32)
         M = M_base * (1.0 + perturb)
     else:
         M = M_base
+    if trace is not None:
+        trace['ccm'] = {'perturbed': perturbed,
+                        'matrix': M.astype(float).tolist()}
     return M
 
 
@@ -267,12 +289,19 @@ def sample_noise_params(rng: np.random.Generator, cfg: dict) -> tuple:
     return float(beta_1), float(beta_2)
 
 
-def sample_virtual_camera(rng: np.random.Generator, cfg: dict) -> dict:
-    """采样虚拟相机参数（基线无光学参数）。"""
+def sample_virtual_camera(rng: np.random.Generator, cfg: dict,
+                          trace: dict | None = None) -> dict:
+    """采样虚拟相机参数（基线无光学参数）。
+
+    trace: 可选遥测字典；透传给 WB / CCM 采样器。
+    """
     vc = {}
-    vc['wb_gains'] = sample_wb_gains(rng, cfg)
-    vc['ccm_matrix'] = sample_ccm_matrix(rng, cfg)
+    vc['wb_gains'] = sample_wb_gains(rng, cfg, trace=trace)
+    vc['ccm_matrix'] = sample_ccm_matrix(rng, cfg, trace=trace)
     vc['beta_1'], vc['beta_2'] = sample_noise_params(rng, cfg)
+    if trace is not None:
+        trace['beta_1'] = float(vc['beta_1'])
+        trace['beta_2'] = float(vc['beta_2'])
     return vc
 
 
@@ -316,13 +345,20 @@ def apply_sensor_noise(I_linear: np.ndarray, beta_1: float, beta_2,
 
 
 def apply_chroma_noise(I_linear: np.ndarray, rng: np.random.Generator,
-                       cfg: dict) -> np.ndarray:
-    """彩色噪声：主要影响色度，不显著改变亮度，保留原始 G 通道。"""
+                       cfg: dict, trace: dict | None = None) -> np.ndarray:
+    """彩色噪声：主要影响色度，不显著改变亮度，保留原始 G 通道。
+
+    trace: 可选遥测字典；只记录已抽取的值，不额外抽随机数。
+    """
     cn = cfg['sensor']['chroma_noise']
     if not cn['enable'] or rng.random() >= cn['prob']:
+        if trace is not None:
+            trace['chroma_noise'] = {'applied': False, 'sigma': None}
         return I_linear
 
     sigma = rng.uniform(*cn['sigma_range'])
+    if trace is not None:
+        trace['chroma_noise'] = {'applied': True, 'sigma': float(sigma)}
     Y = 0.299 * I_linear[..., 0] + 0.587 * I_linear[..., 1] + 0.114 * I_linear[..., 2]
     R_Y = I_linear[..., 0] - Y
     B_Y = I_linear[..., 2] - Y
@@ -339,14 +375,22 @@ def apply_chroma_noise(I_linear: np.ndarray, rng: np.random.Generator,
 
 
 def apply_dark_region_noise_boost(I_linear: np.ndarray, beta_2: float,
-                                  rng: np.random.Generator, cfg: dict):
-    """暗部区域提升 beta_2，返回逐像素有效 beta_2 [H,W,1]。"""
+                                  rng: np.random.Generator, cfg: dict,
+                                  trace: dict | None = None):
+    """暗部区域提升 beta_2，返回逐像素有效 beta_2 [H,W,1]。
+
+    trace: 可选遥测字典；只记录已抽取的值，不额外抽随机数。
+    """
     dr = cfg['sensor']['dark_region_noise_boost']
     if not dr['enable'] or rng.random() >= dr['prob']:
+        if trace is not None:
+            trace['dark_region_boost'] = {'applied': False, 'boost': None}
         return np.full((*I_linear.shape[:2], 1), beta_2, dtype=np.float32)
 
     threshold = dr['luminance_threshold']
     boost = rng.uniform(*dr['beta_2_boost_range'])
+    if trace is not None:
+        trace['dark_region_boost'] = {'applied': True, 'boost': float(boost)}
     lum = 0.299 * I_linear[..., 0] + 0.587 * I_linear[..., 1] + 0.114 * I_linear[..., 2]
     w_dark = np.clip((threshold - lum) / max(threshold, 1e-6), 0.0, 1.0)
     beta_2_eff = beta_2 * (1.0 + boost * w_dark[..., None])
@@ -354,20 +398,24 @@ def apply_dark_region_noise_boost(I_linear: np.ndarray, beta_2: float,
 
 
 def apply_noise_chain(I_linear: np.ndarray, vc: dict, rng: np.random.Generator,
-                      cfg: dict) -> np.ndarray:
-    """完整噪声链：主噪声 + 彩色噪声 + 暗部增强。"""
+                      cfg: dict, trace: dict | None = None) -> np.ndarray:
+    """完整噪声链：主噪声 + 彩色噪声 + 暗部增强。
+
+    trace: 可选遥测字典；透传给暗部增强 / 彩色噪声子步骤。
+    """
     beta_1 = vc['beta_1']
     beta_2 = vc['beta_2']
 
     # 暗部增强：返回逐像素 beta_2_eff [H,W,1]
-    beta_2_eff = apply_dark_region_noise_boost(I_linear, beta_2, rng, cfg)
+    beta_2_eff = apply_dark_region_noise_boost(I_linear, beta_2, rng, cfg,
+                                                trace=trace)
     # 广播为 [H,W,3] -> 直接传给 apply_sensor_noise 时 squeeze 为 [H,W]
     beta_2_per_pixel = beta_2_eff[..., 0]  # [H,W]
 
     I_noisy = apply_sensor_noise(I_linear, beta_1, beta_2_per_pixel, rng)
 
     if cfg['sensor']['chroma_noise']['enable']:
-        I_noisy = apply_chroma_noise(I_noisy, rng, cfg)
+        I_noisy = apply_chroma_noise(I_noisy, rng, cfg, trace=trace)
 
     return I_noisy
 
@@ -377,12 +425,19 @@ def apply_noise_chain(I_linear: np.ndarray, vc: dict, rng: np.random.Generator,
 # ---------------------------------------------------------------------------- #
 
 def apply_vignetting(I_srgb: np.ndarray, rng: np.random.Generator,
-                     cfg: dict) -> np.ndarray:
-    """渐晕效应。"""
+                     cfg: dict, trace: dict | None = None) -> np.ndarray:
+    """渐晕效应。
+
+    trace: 可选遥测字典；只记录已抽取的值，不额外抽随机数。
+    """
     vg = cfg['forward_isp']['vignetting']
     if rng.random() >= vg['prob']:
+        if trace is not None:
+            trace['vignetting'] = {'applied': False, 'strength': None}
         return I_srgb
     strength = rng.uniform(*vg['strength_range'])
+    if trace is not None:
+        trace['vignetting'] = {'applied': True, 'strength': float(strength)}
     H, W, _ = I_srgb.shape
     cy, cx = H / 2.0, W / 2.0
     y, x = np.ogrid[:H, :W]
@@ -393,12 +448,27 @@ def apply_vignetting(I_srgb: np.ndarray, rng: np.random.Generator,
 
 
 def apply_sharpening(I_srgb: np.ndarray, rng: np.random.Generator,
-                     cfg: dict) -> np.ndarray:
-    """Unsharp Masking 锐化。"""
+                     cfg: dict, trace: dict | None = None,
+                     overrides: dict | None = None) -> np.ndarray:
+    """Unsharp Masking 锐化。
+
+    trace: 可选遥测字典；只记录已抽取的值，不额外抽随机数。
+    overrides: 可选参数覆盖（如 {'amount_range': [0.5, 1.0]}），由复合退化
+        联合触发使用；命中覆盖时跳过自身 prob 门控并改用覆盖区间。
+        overrides 为 None 时行为与原实现完全一致。
+    """
     sh = cfg['forward_isp']['sharpening']
-    if rng.random() >= sh['prob']:
+    forced = overrides is not None
+    if not forced and rng.random() >= sh['prob']:
+        if trace is not None:
+            trace['sharpening'] = {'applied': False, 'amount': None,
+                                   'forced': False}
         return I_srgb
-    amount = rng.uniform(*sh['amount_range'])
+    amount_range = (overrides or {}).get('amount_range', sh['amount_range'])
+    amount = rng.uniform(*amount_range)
+    if trace is not None:
+        trace['sharpening'] = {'applied': True, 'amount': float(amount),
+                               'forced': bool(forced)}
     ksize = sh['radius'] * 2 + 1
     I_blur = cv2.GaussianBlur(I_srgb, (ksize, ksize), 0.0)
     I_sharp = I_srgb + amount * (I_srgb - I_blur)
@@ -406,23 +476,63 @@ def apply_sharpening(I_srgb: np.ndarray, rng: np.random.Generator,
 
 
 def apply_color_cast(I_srgb: np.ndarray, rng: np.random.Generator,
-                     cfg: dict) -> np.ndarray:
-    """偏色：sRGB 域加通道偏移。"""
+                     cfg: dict, trace: dict | None = None,
+                     overrides: dict | None = None) -> np.ndarray:
+    """偏色：sRGB 域加通道偏移。
+
+    trace: 可选遥测字典；只记录已抽取的值，不额外抽随机数。
+    overrides: 可选参数覆盖（如 {'offset_range': [-0.12, 0.12]}），由复合退化
+        联合触发使用；命中覆盖时跳过自身 prob 门控并改用覆盖区间。
+        overrides 为 None 时行为与原实现完全一致。
+    """
     cc = cfg['forward_isp']['color_cast']
-    if rng.random() >= cc['prob']:
+    forced = overrides is not None
+    if not forced and rng.random() >= cc['prob']:
+        if trace is not None:
+            trace['color_cast'] = {'applied': False, 'offsets': None,
+                                   'forced': False}
         return I_srgb
-    offsets = rng.uniform(*cc['offset_range'], size=3).astype(np.float32)
+    offset_range = (overrides or {}).get('offset_range', cc['offset_range'])
+    offsets = rng.uniform(*offset_range, size=3).astype(np.float32)
+    if trace is not None:
+        trace['color_cast'] = {'applied': True,
+                               'offsets': [float(v) for v in offsets],
+                               'forced': bool(forced)}
     return np.clip(I_srgb + offsets[None, None, :], 0.0, 1.0).astype(np.float32)
 
 
+def resolve_compound(compound, rng: np.random.Generator) -> dict:
+    """解析复合退化联合触发条目。
+
+    compound: 配置中的条目列表，每项 {name, prob, members:[...],
+              overrides:{member:{...}}}。为空/缺省 → 返回 {} 且**不抽随机数**，
+              行为与未启用复合退化完全一致。
+
+    返回: {member: overrides} —— 被强制生效的成员及其参数覆盖。
+    约定：按配置顺序对每条条目只抽一次 rng.random()，不多抽。
+    """
+    forced = {}
+    for entry in (compound or []):
+        if rng.random() < float(entry.get('prob', 0.0)):
+            overrides = entry.get('overrides') or {}
+            for member in entry.get('members', []):
+                forced[member] = overrides.get(member) or {}
+    return forced
+
+
 def forward_isp(I_noisy_raw: np.ndarray, vc: dict, rng: np.random.Generator,
-                cfg: dict) -> np.ndarray:
+                cfg: dict, trace: dict | None = None) -> np.ndarray:
     """完整正向 ISP。
 
     Input:  I_noisy_raw [H,W,3] float32 [0,1]
             vc: virtual camera params (含 wb_gains, ccm_matrix)
             rng: np.random.Generator
     Output: I_srgb [H,W,3] float32 [0,1] RGB
+    trace: 可选遥测字典；只记录已抽取的值，不额外抽随机数。
+
+    复合退化（forward_isp.compound）：命中的成员跳过自身 prob 门控，
+    并采用 overrides 里的参数区间；compound 缺省时完全不抽随机数，
+    行为与原实现逐像素一致。
     """
     # 1. 正向 WB
     g_r, g_g, g_b = vc['wb_gains']
@@ -439,14 +549,21 @@ def forward_isp(I_noisy_raw: np.ndarray, vc: dict, rng: np.random.Generator,
     I_srgb = smoothstep_forward(I_lin_srgb)
     I_srgb = np.clip(I_srgb, 0.0, 1.0)
 
-    # 4. 可选风格化模块
+    # 4. 可选风格化模块（+ 复合退化联合触发）
     fi = cfg['forward_isp']
+    compound = fi.get('compound') or []
+    forced = resolve_compound(compound, rng) if compound else {}
+    if trace is not None:
+        trace['compound'] = {k: dict(v) for k, v in forced.items()}
+
     if fi['vignetting']['prob'] > 0:
-        I_srgb = apply_vignetting(I_srgb, rng, cfg)
-    if fi['sharpening']['prob'] > 0:
-        I_srgb = apply_sharpening(I_srgb, rng, cfg)
-    if fi['color_cast']['prob'] > 0:
-        I_srgb = apply_color_cast(I_srgb, rng, cfg)
+        I_srgb = apply_vignetting(I_srgb, rng, cfg, trace=trace)
+    if fi['sharpening']['prob'] > 0 or 'sharpening' in forced:
+        I_srgb = apply_sharpening(I_srgb, rng, cfg, trace=trace,
+                                   overrides=forced.get('sharpening'))
+    if fi['color_cast']['prob'] > 0 or 'color_cast' in forced:
+        I_srgb = apply_color_cast(I_srgb, rng, cfg, trace=trace,
+                                   overrides=forced.get('color_cast'))
 
     return np.clip(I_srgb, 0.0, 1.0).astype(np.float32)
 
@@ -455,8 +572,12 @@ def forward_isp(I_noisy_raw: np.ndarray, vc: dict, rng: np.random.Generator,
 # 数码变焦与 JPEG 压缩
 # ---------------------------------------------------------------------------- #
 
-def double_jpeg(I: np.ndarray, rng: np.random.Generator, cfg: dict) -> np.ndarray:
-    """Double-JPEG。要求: 不使用 np.roll; 不做 8x8 网格偏移; 内存内编解码, 不写磁盘。"""
+def double_jpeg(I: np.ndarray, rng: np.random.Generator, cfg: dict,
+                trace: dict | None = None) -> np.ndarray:
+    """Double-JPEG。要求: 不使用 np.roll; 不做 8x8 网格偏移; 内存内编解码, 不写磁盘。
+
+    trace: 可选遥测字典；只记录已抽取的值，不额外抽随机数。
+    """
     jp = cfg['jpeg']
 
     # 转 uint8 BGR for cv2
@@ -468,7 +589,10 @@ def double_jpeg(I: np.ndarray, rng: np.random.Generator, cfg: dict) -> np.ndarra
     _, buf1 = cv2.imencode('.jpg', I_bgr, [cv2.IMWRITE_JPEG_QUALITY, qf1])
     I_jpg1 = cv2.imdecode(buf1, cv2.IMREAD_COLOR)
 
+    doubled = False
+    qf2 = None
     if rng.random() < jp['double_prob']:
+        doubled = True
         # Second JPEG (lower QF, no grid offset)
         qf2_ratio = rng.uniform(*jp['qf2_ratio'])
         qf2 = max(int(qf1 * qf2_ratio), 10)
@@ -477,17 +601,24 @@ def double_jpeg(I: np.ndarray, rng: np.random.Generator, cfg: dict) -> np.ndarra
     else:
         I_final = I_jpg1
 
+    if trace is not None:
+        trace['jpeg'] = {'qf1': int(qf1),
+                         'qf2': (int(qf2) if qf2 is not None else None),
+                         'double': bool(doubled)}
+
     I_final_rgb = cv2.cvtColor(I_final, cv2.COLOR_BGR2RGB)
     return (I_final_rgb.astype(np.float32) / 255.0)
 
 
 def zoom_and_jpeg(I_srgb: np.ndarray, rng: np.random.Generator, cfg: dict,
-                  blur_strength: float = 0.0) -> np.ndarray:
+                  blur_strength: float = 0.0,
+                  trace: dict | None = None) -> np.ndarray:
     """Down-Up resize 与 JPEG 压缩（合并实现）。
 
     Input:  I_srgb [H,W,3] float32 [0,1] RGB
             blur_strength: 前置光学模糊强度（基线固定 0.0）
     Output: I_lq [H,W,3] float32 [0,1] RGB
+    trace: 可选遥测字典；只记录已抽取的值，不额外抽随机数。
     """
     z = cfg['zoom']
     jp = cfg['jpeg']
@@ -496,8 +627,12 @@ def zoom_and_jpeg(I_srgb: np.ndarray, rng: np.random.Generator, cfg: dict,
     lo, hi = z['scale_factor_range']
     th = float(min(max(z['severe_threshold'], lo), hi))
 
+    zoom_applied = False
+    severe = False
+    scale = None
     # 1. Down-Up Resize
     if rng.random() < z['prob']:
+        zoom_applied = True
         # 决定是否使用 severe zoom
         if blur_strength < 0.1:
             severe = rng.random() < z['severe_prob_when_no_blur']
@@ -508,6 +643,7 @@ def zoom_and_jpeg(I_srgb: np.ndarray, rng: np.random.Generator, cfg: dict,
             a = rng.uniform(lo, th)
         else:
             a = rng.uniform(th, hi)
+        scale = float(a)
 
         H, W = I_srgb.shape[:2]
         interp = rng.choice(np.array([cv2.INTER_LINEAR, cv2.INTER_CUBIC]))
@@ -517,8 +653,15 @@ def zoom_and_jpeg(I_srgb: np.ndarray, rng: np.random.Generator, cfg: dict,
         I = I_srgb
 
     # 2. Double-JPEG
+    jpeg_applied = False
     if rng.random() < jp['prob']:
-        I = double_jpeg(I, rng, cfg)
+        jpeg_applied = True
+        I = double_jpeg(I, rng, cfg, trace=trace)
+
+    if trace is not None:
+        trace['zoom'] = {'applied': zoom_applied, 'severe': bool(severe),
+                         'scale': scale}
+        trace.setdefault('jpeg', {})['applied'] = jpeg_applied
 
     return I.astype(np.float32)
 
@@ -605,14 +748,18 @@ def precompute_legal_angles(output_path: str):
 
 
 def apply_motion_blur(I_linear: np.ndarray, rng: np.random.Generator, cfg: dict,
-                      legal_angles_table: dict = None) -> np.ndarray:
+                      legal_angles_table: dict = None,
+                      trace: dict | None = None) -> np.ndarray:
     """运动模糊应用（概率门控在调度级完成，本函数只负责渲染）。
 
     I_linear: [H,W,3] float32 [0,1]
     说明：调度器已判定本阶段启用，因此这里不再内部判 prob，避免 0.3×0.3=0.09
     的重复门控（见设计书 §9.5）。
+    trace: 可选遥测字典；只记录已抽取的值，不额外抽随机数。
     """
     r, theta = sample_motion_blur_params(rng, cfg, legal_angles_table)
+    if trace is not None:
+        trace['motion_blur'] = {'r': float(r), 'theta': int(theta)}
     kernel = generate_motion_kernel(r, theta)
     # 多通道卷积（单通道核）
     I_blur = cv2.filter2D(I_linear, -1, kernel, borderType=cv2.BORDER_REFLECT)
@@ -695,33 +842,55 @@ class FlareTemplateBank:
         return template.astype(np.float32)
 
 
-def should_apply_flare(I: np.ndarray, rng: np.random.Generator, cfg: dict) -> bool:
+def should_apply_flare(I: np.ndarray, rng: np.random.Generator, cfg: dict,
+                       trace: dict | None = None) -> bool:
     """触发门控。应在 sRGB 域（zoom_jpeg 之后）判定高光。
 
     - flare.prob: 全局是否尝试本阶段（接线，不再死配置）
     - gate.type=prob: 直接按 gate.value 概率
     - gate.type=highlight: 高光比例超过 gate.value 时按 highlight_prob，
       否则按 default_prob
+
+    trace: 可选遥测字典；只记录已抽取的值，不额外抽随机数。
+        记录 flare 的「尝试(prob 门控)→门控概率→最终放行」三段，
+        便于区分 flare.prob 的尝试率与实际生效率。
     """
     fl = cfg['flare']
     if rng.random() >= fl['prob']:
+        if trace is not None:
+            trace['flare_gate'] = {'attempted': True, 'passed_prob': False,
+                                   'gate_prob': None, 'applied': False}
         return False
     gate = fl['gate']
+    gate_prob = None
     if gate['type'] == 'prob':
-        return rng.random() < gate['value']
+        gate_prob = float(gate['value'])
+        ok = rng.random() < gate_prob
     elif gate['type'] == 'highlight':
         highlight_ratio = float(np.mean(np.max(I, axis=-1) > 0.95))
         if highlight_ratio > gate['value']:
-            return rng.random() < gate.get('highlight_prob', 0.8)
+            gate_prob = float(gate.get('highlight_prob', 0.8))
         else:
-            return rng.random() < gate.get('default_prob', 0.2)
-    return False
+            gate_prob = float(gate.get('default_prob', 0.2))
+        ok = rng.random() < gate_prob
+    else:
+        ok = False
+    if trace is not None:
+        trace['flare_gate'] = {'attempted': True, 'passed_prob': True,
+                               'gate_prob': gate_prob, 'applied': bool(ok)}
+    return ok
 
 
 def apply_flare(I_bg: np.ndarray, flare_template: np.ndarray,
-                rng: np.random.Generator, cfg: dict) -> np.ndarray:
-    """Screen 混合叠加眩光。"""
+                rng: np.random.Generator, cfg: dict,
+                trace: dict | None = None) -> np.ndarray:
+    """Screen 混合叠加眩光。
+
+    trace: 可选遥测字典；只记录已抽取的值，不额外抽随机数。
+    """
     intensity = rng.uniform(*cfg['flare']['intensity_range'])
+    if trace is not None:
+        trace['flare'] = {'applied': True, 'intensity': float(intensity)}
     # 模板尺寸与背景不一致时缩放（保证非 512×512 输入也能叠加，避免广播崩溃）
     if (flare_template.shape[0] != I_bg.shape[0] or flare_template.shape[1] != I_bg.shape[1]):
         flare_template = cv2.resize(
@@ -901,10 +1070,14 @@ class SceneDegradation:
         self.master_rng = np.random.default_rng(seed)
 
     def __call__(self, gt_name: str, master_rng: np.random.Generator = None,
-                 source: str = 'gt', debug: bool = False) -> dict:
+                 source: str = 'gt', debug: bool = False,
+                 telemetry: bool = False) -> dict:
         """合成单个样本。
 
         Output: {'lq', 'gt', 'sample_params', 'debug'}
+        telemetry: True 时 sample_params 额外带 'stages'（逐阶段
+            enabled/changed/params 遥测）与 'vc_telemetry'（WB/CCM/beta 采样）。
+            遥测不改变随机流，telemetry=False 时输出与原实现逐像素一致。
         """
         if master_rng is None:
             master_rng = self.master_rng
@@ -913,10 +1086,13 @@ class SceneDegradation:
         sample_rng = np.random.default_rng(sample_seed)
 
         record = self.manifest.get(gt_name)
-        vc = sample_virtual_camera(sample_rng, self.cfg)
+        vc_trace = {} if telemetry else None
+        vc = sample_virtual_camera(sample_rng, self.cfg, trace=vc_trace)
 
         if source == 'gt':
-            lq, gt, params, debug_data = self._full_pipeline(record, vc, sample_rng, debug)
+            lq, gt, params, debug_data = self._full_pipeline(
+                record, vc, sample_rng, debug, telemetry=telemetry,
+                vc_trace=vc_trace)
         elif source == 'flare3d_lq':
             lq, gt, params, debug_data = self._flare3d_pipeline(record, vc, sample_rng, debug)
         else:
@@ -931,7 +1107,8 @@ class SceneDegradation:
         }
 
     def _full_pipeline(self, record: dict, vc: dict, rng: np.random.Generator,
-                       debug: bool) -> tuple:
+                       debug: bool, telemetry: bool = False,
+                       vc_trace: dict | None = None) -> tuple:
         """Returns: (lq, gt, params, debug_data)"""
         # 加载离线产物（支持自定义 loader，如 zip 批次读取）
         if self.linear_raw_loader is not None:
@@ -953,10 +1130,15 @@ class SceneDegradation:
 
         params = {'vc': serialize_vc(vc), 'stages_run': []}
         debug_data = {} if debug else None
+        if telemetry:
+            params['stages'] = []
+            if vc_trace:
+                params['vc_telemetry'] = vc_trace
 
         # 1. 决定每个阶段是否启用（概率门控在这里统一完成）
         enabled_stages = []
-        if rng.random() < self.cfg['motion_blur']['prob']:
+        motion_blur_gate = float(rng.random())
+        if motion_blur_gate < self.cfg['motion_blur']['prob']:
             enabled_stages.append('motion_blur')
         enabled_stages.append('sensor_noise')  # 必选
         enabled_stages.append('forward_isp')   # 必选
@@ -967,31 +1149,54 @@ class SceneDegradation:
         # 2. 从预生成序列中选择满足约束的子序列
         seq = _select_sequence(self.sequences, enabled_stages, rng)
 
+        # 遥测状态：逐阶段记录 enabled / changed / 实际采样参数
+        stage_state = {}
+        for s in DEFAULT_STAGES:
+            stage_state[s] = {'stage': s, 'enabled': False,
+                              'changed': False, 'params': {}}
+        if 'motion_blur' in enabled_stages:
+            stage_state['motion_blur']['enabled'] = True
+        for s in ('sensor_noise', 'forward_isp', 'zoom_jpeg'):
+            stage_state[s]['enabled'] = True
+
         # 3. 按序执行；仅当阶段真正改变图像时才写入 stages_run / debug
         for stage in seq:
             applied = False
+            stage_trace = {}
+            before = I
             if stage == 'motion_blur':
-                I = apply_motion_blur(I, rng, self.cfg, self.legal_angles_table)
+                I = apply_motion_blur(I, rng, self.cfg, self.legal_angles_table,
+                                      trace=stage_trace)
                 applied = True
             elif stage == 'sensor_noise':
-                I = apply_noise_chain(I, vc, rng, self.cfg)
+                I = apply_noise_chain(I, vc, rng, self.cfg, trace=stage_trace)
                 applied = True
             elif stage == 'forward_isp':
-                I = forward_isp(I, vc, rng, self.cfg)
+                I = forward_isp(I, vc, rng, self.cfg, trace=stage_trace)
                 applied = True
             elif stage == 'zoom_jpeg':
-                I = zoom_and_jpeg(I, rng, self.cfg, blur_strength=0.0)
+                I = zoom_and_jpeg(I, rng, self.cfg, blur_strength=0.0,
+                                  trace=stage_trace)
                 applied = True
             elif stage == 'flare':
                 # 在 sRGB 域（zoom_jpeg 之后）实时门控
-                if self.flare_bank is not None and should_apply_flare(I, rng, self.cfg):
+                if self.flare_bank is not None and should_apply_flare(
+                        I, rng, self.cfg, trace=stage_trace):
                     flare_template = self.flare_bank.sample(rng)
-                    I = apply_flare(I, flare_template, rng, self.cfg)
+                    I = apply_flare(I, flare_template, rng, self.cfg,
+                                    trace=stage_trace)
                     applied = True
+                stage_state['flare']['enabled'] = applied
             if applied:
                 params['stages_run'].append(stage)
                 if debug:
                     debug_data[f'after_{stage}'] = I.copy()
+                stage_state[stage]['changed'] = not np.array_equal(before, I)
+            stage_state[stage]['params'].update(stage_trace)
+
+        if telemetry:
+            for s in DEFAULT_STAGES:
+                params['stages'].append(stage_state[s])
 
         return I.astype(np.float32), gt.astype(np.float32), params, debug_data
 
